@@ -18,12 +18,10 @@ def process_deployment(repo_url, environment, user_name, deployment_id):
     if not result["success"]:
         db = SessionLocal()
         try:
-            dep = db.query(Deployment).filter(Deployment.id == deployment_id).first()
-            if dep:
-                dep.status = "TRIGGER_FAILED"
-                db.commit()
-        finally:
-            db.close()
+            result = deploy_repo(repo_url, environment)
+        except Exception as e:
+            result = {"success": False, "error": str(e)}
+        print(f"Deploy result: {result}", flush=True)
 
 @slack_bp.route("/slack", methods=["POST"])
 def slack_commands():
