@@ -3,6 +3,8 @@ from database import SessionLocal
 from models import Deployment
 from chatops_services.github_service import trigger_github_deployment
 from datetime import datetime
+from chatops_services.railway_service import deploy_repo
+from chatops_services.slack_service import notify_slack
 import threading
 
 slack_bp = Blueprint("slack", __name__)
@@ -146,3 +148,17 @@ def slack_commands():
             db.close()
 
     return jsonify({"text": "Unknown command."})
+def process_deployment(repo_url, environment, user_name, deployment_id):
+    db = SessionLocal()
+    try:
+        dep = db.query(Deployment).filter(Deployment.id == deployment_id).first()
+        try:
+            result = deploy_repo(repo_url, environment)
+        except Exception as e:
+            result = {"success": False, "error": str(e)}
+        dep.status = "SUCCESS" if result["success"] else "FAILED"
+        dep.url = result.get("url", "")
+        db.commit(); db.refresh(dep)
+        notify_slack(dep, dep.status, environment, "")
+    finally:
+        db.close()
