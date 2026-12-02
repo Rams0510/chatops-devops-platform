@@ -1,4 +1,5 @@
 import os, time, requests
+from chatops_services.github_service import parse_repo, detect_project_type, inject_deployment_files
 
 API = "https://backboard.railway.app/graphql/v2"
 TOKEN = os.environ.get("RAILWAY_TOKEN", "")
@@ -12,20 +13,30 @@ def gql(query, variables=None):
         raise Exception(data["errors"][0]["message"])
     return data["data"]
 
-def get_project():
-    return gql("""query($id:String!){ project(id:$id){
-        environments{edges{node{id name}}}
-        services{edges{node{id name}}} } }""", {"id": PROJECT_ID})["project"]
+def get_domain(service_id, env_id):
+    try:
+        return gql("""mutation($i:ServiceDomainCreateInput!){
+            serviceDomainCreate(input:$i){domain}}""",
+            {"i": {"serviceId": service_id, "environmentId": env_id,
+                   "targetPort": 8080}})["serviceDomainCreate"]["domain"]
+    except Exception:
+        d = gql("""query($p:String!,$e:String!,$s:String!){
+            domains(projectId:$p, environmentId:$e, serviceId:$s){
+            serviceDomains{domain}}}""",
+            {"p": PROJECT_ID, "e": env_id, "s": service_id})
+        return d["domains"]["serviceDomains"][0]["domain"]
 
 def deploy_repo(repo_url, environment):
-    owner, repo = repo_url.rstrip("/").split("/")[-2:]
+    owner, repo = parse_repo(repo_url)
     name = f"{repo}-{environment}".lower()[:40]
-    project = get_project()
+    inject_deployment_files(owner, repo, detect_project_type(owner, repo))
 
-    env_id = next((e["node"]["id"] for e in project["environments"]["edges"]
-                   if e["node"]["name"] == environment),
-                  project["environments"]["edges"][0]["node"]["id"])
-
+    project = gql("""query($id:String!){ project(id:$id){
+        environments{edges{node{id name}}}
+        services{edges{node{id name}}} } }""", {"id": PROJECT_ID})["project"]
+    envs = project["environments"]["edges"]
+    env_id = next((e["node"]["id"] for e in envs if e["node"]["name"] == environment),
+                  envs[0]["node"]["id"])
     svc = next((s["node"] for s in project["services"]["edges"]
                 if s["node"]["name"] == name), None)
 
@@ -39,27 +50,20 @@ def deploy_repo(repo_url, environment):
             serviceCreate(input:$i){id}}""",
             {"i": {"projectId": PROJECT_ID, "name": name,
                    "source": {"repo": f"{owner}/{repo}"}}})["serviceCreate"]["id"]
+        gql("""mutation($e:String!,$s:String!){
+            serviceInstanceDeployV2(environmentId:$e, serviceId:$s)}""",
+            {"e": env_id, "s": service_id})
 
-    try:
-        domain = gql("""mutation($i:ServiceDomainCreateInput!){
-            serviceDomainCreate(input:$i){domain}}""",
-            {"i": {"serviceId": service_id, "environmentId": env_id}}
-        )["serviceDomainCreate"]["domain"]
-    except Exception:  # domain already exists
-        d = gql("""query($p:String!,$e:String!,$s:String!){
-            domains(projectId:$p, environmentId:$e, serviceId:$s){
-            serviceDomains{domain}}}""",
-            {"p": PROJECT_ID, "e": env_id, "s": service_id})
-        domain = d["domains"]["serviceDomains"][0]["domain"]
+    domain = get_domain(service_id, env_id)
 
-    # wait up to 5 min for a real deployment result
-    for _ in range(30):
+    for _ in range(18):
         time.sleep(10)
-        dep = gql("""query($i:DeploymentListInput!){
+        edges = gql("""query($i:DeploymentListInput!){
             deployments(input:$i, first:1){edges{node{status}}}}""",
             {"i": {"projectId": PROJECT_ID, "environmentId": env_id,
                    "serviceId": service_id}})["deployments"]["edges"]
-        status = dep[0]["node"]["status"] if dep else "NONE"
+        status = edges[0]["node"]["status"] if edges else "NONE"
+        print(f"Railway status: {status}", flush=True)
         if status == "SUCCESS":
             return {"success": True, "url": f"https://{domain}"}
         if status in ("FAILED", "CRASHED"):
